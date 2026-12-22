@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<title>Carte opérations - Orthophoto/Cadastre</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  #map { width: 100%; height: 100vh; background: #eef1f4; }
+  .leaflet-popup-content-wrapper {
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.75);
+    box-shadow: 0 1px 6px rgba(0,0,0,.25);
+  }
+  .leaflet-popup-tip { background: rgba(255, 255, 255, 0.75); }
+  .leaflet-popup-content { margin: 6px 8px; }
+  .op-popup { font-size: 12px; line-height: 1.35; color: #000; cursor: zoom-in; }
+  .op-popup .row { display: flex; gap: 6px; white-space: nowrap; color: #000; }
+  .op-popup .row + .row { margin-top: 1px; }
+  .op-popup .label { color: #000; font-weight: 700; }
+  .op-popup .label::after { content: ":"; }
+  .cadastre-toggle {
+    background: rgba(255,255,255,0.9);
+    padding: 5px 8px;
+    border-radius: 4px;
+    box-shadow: 0 1px 4px rgba(0,0,0,.3);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .cadastre-toggle input { margin: 0; cursor: pointer; }
+  .op-empty {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+    background: #fff; padding: 6px 14px; border-radius: 6px; box-shadow: 0 1px 4px rgba(0,0,0,.2);
+    font-size: 13px; color: #444; z-index: 1000; display: none;
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="op-empty" id="emptyMsg">Aucune coordonnée à afficher</div>
+
+<script>
+const MAX_ZOOM = 19;
+const FIT_MAX_ZOOM = 13; // plafond du zoom automatique (fitBounds), réduit pour éviter un zoom trop fort sur sélection
+const SELECT_ZOOM = 17; // zoom appliqué quand on sélectionne une ligne dans le tableau
+
+// --- Couleurs par commune -----------------------------------------------
+// Seuls les EPCI dont le nom (normalisé) CONTIENT un de ces mots-clés sont colorés par commune.
+// Pour étendre à un autre EPCI, ajouter un mot-clé ici (ex. 'grand poitiers').
+const EPCI_COLORISES = ['pays basque'];
+const COMMUNE_PALETTE = [
+  '#b5534a', '#5f8f5a', '#d1a23f', '#4f6f9f', '#8a5f9a', '#4f9aa8',
+  '#c47a9a', '#9aa84f', '#3f7f76', '#9a7048', '#7a3f45', '#6f7f8f'
+];
+// Au-delà de la palette : teinte générée (angle d'or) pour ne jamais réutiliser une couleur.
+function colorForIndex(idx) {
+  if (idx < COMMUNE_PALETTE.length) return COMMUNE_PALETTE[idx];
+  const hue = Math.round((idx * 137.508) % 360);
+  return `hsl(${hue}, 40%, 50%)`;
+}
+const communeColors = {}; // commune normalisée -> couleur (conservée entre les rafraîchissements)
+
+const COLUMN_MAPPING = [
+  { name: "Latitude", title: "Latitude", type: "Numeric", strictType: true },
+  { name: "Longitude", title: "Longitude", type: "Numeric", strictType: true },
+  { name: "Popup1", title: "Popup - champ 1", optional: true, type: "Any" },
+  { name: "Popup2", title: "Popup - champ 2", optional: true, type: "Any" },
+  { name: "Popup3", title: "Popup - champ 3", optional: true, type: "Any" },
+  { name: "Popup4", title: "Popup - Logements total", optional: true, type: "Any" },
+  { name: "Popup5", title: "Popup - dont LS", optional: true, type: "Any" },
+  { name: "EPCI", title: "EPCI (couleur par commune)", optional: true, type: "Any" },
+  { name: "Commune", title: "Commune (couleur du marqueur)", optional: true, type: "Any" }
+];
+
+const FIXED_LABELS = {
+  Popup4: "Logements total",
+  Popup5: "dont LS"
+};
+
+grist.ready({
+  columns: COLUMN_MAPPING,
+  requiredAccess: "read table",
+  allowSelectBy: true
+});
+
+let map = null;
+let cadastre = null;
+let markersLayer = null;
+let markersByRowId = {};
+let selectedRowId = null;
+let pendingRecords = null;
+let pendingMappings = null;
+let mapInitialized = false;
+
+function escapeHtml(str) {
+  if (str === null || str === undefined) return '';
+  return String(str).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+// Insensible aux accents, à la casse et à la ponctuation.
+function normalizeLabel(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function isEpciColorise(rec) {
+  const epci = normalizeLabel(rec.EPCI);
+  if (!epci) return false;
+  return EPCI_COLORISES.some(kw => epci.includes(kw));
+}
+
+// Renvoie la clé de commune si le marqueur doit être coloré par commune, sinon null.
+function communeKey(rec) {
+  if (!isEpciColorise(rec)) return null;
+  const key = normalizeLabel(rec.Commune);
+  return key || null;
+}
+
+// Attribue une couleur aux nouvelles communes (ordre alphabétique), sans changer celles déjà attribuées.
+function assignCommuneColors(mappedRecords) {
+  const nouvelles = new Set();
+  mappedRecords.forEach(rec => {
+    const key = communeKey(rec);
+    if (key && !communeColors[key]) nouvelles.add(key);
+  });
+  let idx = Object.keys(communeColors).length;
+  [...nouvelles].sort().forEach(key => {
+    communeColors[key] = colorForIndex(idx);
+    idx++;
+  });
+}
+
+function buildPopupHtml(rec, lat, lng) {
+  const keys = ['Popup1', 'Popup2', 'Popup3', 'Popup4', 'Popup5'];
+  let rows = '';
+  keys.forEach(key => {
+    const val = rec[key];
+    if (val === undefined || val === null || val === '') return;
+    const label = FIXED_LABELS[key];
+    rows += label
+      ? `<div class="row"><span class="label">${label}</span><span>${escapeHtml(val)}</span></div>`
+      : `<div class="row">${escapeHtml(val)}</div>`;
+  });
+  if (!rows) rows = '<div class="row">—</div>';
+  return `<div class="op-popup" data-lat="${lat}" data-lng="${lng}" title="Double-clic pour zoomer">${rows}</div>`;
+}
+
+// color : couleur de la commune (EPCI coloré), sinon undefined -> style orange d'origine
+function markerStyle(selected, color) {
+  if (color) {
+    return selected
+      ? { radius: 12, color: '#ffffff', weight: 3, fillColor: color, fillOpacity: 0.85, opacity: 0.5 }
+      : { radius: 9, color: '#ffffff', weight: 2, fillColor: color, fillOpacity: 0.7, opacity: 0.5 };
+  }
+  return selected
+    ? { radius: 12, color: '#c2540c', weight: 3, fillColor: '#f5a742', fillOpacity: 0.65, opacity: 1 }
+    : { radius: 9, color: '#e07b1f', weight: 2, fillColor: '#f5a742', fillOpacity: 0.45, opacity: 0.9 };
+}
+
+function isNullIsland(lat, lng) {
+  return Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001;
+}
+
+function initMap() {
+  if (mapInitialized) return;
+  mapInitialized = true;
+
+  map = L.map('map', { zoomControl: true, preferCanvas: true, maxZoom: MAX_ZOOM }).setView([46.6, 2.4], 6);
+  map.attributionControl.setPrefix(false); // retire le logo/drapeau Leaflet des crédits
+
+  L.tileLayer(
+    'https://data.geopf.fr/wmts?SERVICE=WMTS&VERSION=1.0.0&REQUEST=GetTile' +
+    '&LAYER=ORTHOIMAGERY.ORTHOPHOTOS&STYLE=normal&TILEMATRIXSET=PM' +
+    '&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/jpeg',
+    {
+      attribution: 'IGN-F/Geoportail',
+      maxZoom: MAX_ZOOM,
+      maxNativeZoom: MAX_ZOOM,
+      tileSize: 256,
+      updateWhenIdle: true,
+      keepBuffer: 1
+    }
+  ).addTo(map);
+
+  cadastre = L.tileLayer(
+    'https://data.geopf.fr/wmts?SERVICE=WMTS&VERSION=1.0.0&REQUEST=GetTile' +
+    '&LAYER=CADASTRALPARCELS.PARCELLAIRE_EXPRESS&STYLE=' + encodeURIComponent('PCI vecteur') +
+    '&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/png',
+    {
+      attribution: 'IGN-F/Cadastre (DGFiP)',
+      maxZoom: MAX_ZOOM,
+      maxNativeZoom: MAX_ZOOM,
+      tileSize: 256,
+      opacity: 0.8,
+      updateWhenIdle: true,
+      keepBuffer: 1,
+      zIndex: 5
+    }
+  );
+
+  const CadastreControl = L.Control.extend({
+    options: { position: 'topright' },
+    onAdd: function() {
+      const container = L.DomUtil.create('div', 'cadastre-toggle');
+      container.innerHTML = '<input type="checkbox" id="cadastreCheckbox"><label for="cadastreCheckbox">Cadastre</label>';
+      L.DomEvent.disableClickPropagation(container);
+      const checkbox = container.querySelector('#cadastreCheckbox');
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) {
+          cadastre.addTo(map);
+        } else {
+          map.removeLayer(cadastre);
+        }
+      });
+      return container;
+    }
+  });
+  map.addControl(new CadastreControl());
+
+  markersLayer = L.layerGroup().addTo(map);
+
+  if (pendingRecords) {
+    redraw(pendingRecords, pendingMappings);
+  }
+}
+
+const observer = new IntersectionObserver((entries) => {
+  entries.forEach(entry => {
+    if (entry.isIntersecting) {
+      initMap();
+      observer.disconnect();
+    }
+  });
+}, { threshold: 0.01 });
+observer.observe(document.getElementById('map'));
+
+window.addEventListener('load', () => setTimeout(initMap, 1500));
+
+function redraw(records, mappings) {
+  pendingRecords = records;
+  pendingMappings = mappings;
+
+  if (!mapInitialized) return;
+
+  markersLayer.clearLayers();
+  markersByRowId = {};
+
+  const emptyMsg = document.getElementById('emptyMsg');
+  if (!records || !records.length) {
+    emptyMsg.style.display = 'block';
+    return;
+  }
+
+  const mapped = records.map(r => grist.mapColumnNames(r, mappings) || r);
+  assignCommuneColors(mapped);
+  const bounds = [];
+  let count = 0;
+
+  mapped.forEach((rec, idx) => {
+    const lat = parseFloat(rec.Latitude);
+    const lng = parseFloat(rec.Longitude);
+    if (isNaN(lat) || isNaN(lng)) return;
+    if (isNullIsland(lat, lng)) return;
+
+    const rowId = records[idx].id;
+    const key = communeKey(rec);
+    const color = key ? communeColors[key] : undefined;
+    const marker = L.circleMarker([lat, lng], markerStyle(rowId === selectedRowId, color));
+    marker._communeColor = color;
+    marker.bindPopup(buildPopupHtml(rec, lat, lng));
+
+    marker.on('click', () => {
+      if (rowId !== undefined) {
+        grist.setCursorPos({ rowId }).catch(() => {});
+      }
+    });
+
+    marker.on('popupopen', (e) => {
+      const el = e.popup.getElement();
+      if (!el) return;
+      const content = el.querySelector('.op-popup');
+      if (!content) return;
+      content.ondblclick = () => {
+        map.setView([lat, lng], MAX_ZOOM);
+      };
+    });
+
+    marker.addTo(markersLayer);
+    markersByRowId[rowId] = marker;
+    bounds.push([lat, lng]);
+    count++;
+  });
+
+  emptyMsg.style.display = count === 0 ? 'block' : 'none';
+
+  if (bounds.length) {
+    map.fitBounds(bounds, { padding: [30, 30], maxZoom: FIT_MAX_ZOOM });
+  }
+}
+
+grist.onRecords((records, mappings) => {
+  redraw(records, mappings);
+});
+
+grist.onRecord((record, mappings) => {
+  if (!record || !mapInitialized) return;
+  selectedRowId = record.id;
+
+  Object.entries(markersByRowId).forEach(([rowId, marker]) => {
+    const isSelected = String(rowId) === String(selectedRowId);
+    marker.setStyle(markerStyle(isSelected, marker._communeColor));
+    if (isSelected) marker.bringToFront();
+  });
+
+  const marker = markersByRowId[selectedRowId];
+  if (marker) {
+    map.setView(marker.getLatLng(), Math.max(map.getZoom(), SELECT_ZOOM));
+    marker.openPopup();
+  }
+});
+</script>
+</body>
+</html>
